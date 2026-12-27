@@ -33,6 +33,14 @@ import type { DeliveryRetentionBounds, ScheduleDeliveryReceipt, ScheduleId } fro
 /** Fixed per-task delivery floor interval, timed or manual, of a target other than `new`; it matches the shortest recurrence spacing. */
 export const MIN_DELIVERY_INTERVAL_MS = MIN_EVERY_INTERVAL_SECONDS * 1_000
 
+/**
+ * Requeues of one reminder by the outstanding-execution recovery before the runtime pauses its tasks.
+ * A target whose turn fails before consuming the reminder returns it to the inbox on every attempt —
+ * without this bound the recovery requeues it forever, because the recovery path has no admission
+ * floor to space its attempts. A consumed reminder resets the count.
+ */
+const MAX_STALLED_RECOVERIES = 3
+
 const MAX_SOURCE_JSON_BYTES = 10 * 1024 * 1024
 
 /** Check the quoted JSON string without allocating an unbounded escaped copy. */
@@ -93,6 +101,8 @@ function batchSessionOf(task: ScheduleTask): SessionIdType | undefined {
 export class ScheduleRuntime {
   private readonly time: TimeSource
   private readonly executing = new Set<ScheduleId>()
+  /** Unprocessed-return counter per requeued reminder identity; entries clear when the reminder is consumed or the tasks pause. */
+  private readonly stalledRecoveries = new Map<ScheduleDeliveryReceipt['messageId'], number>()
   private stopping = false
 
   /**
@@ -213,7 +223,7 @@ export class ScheduleRuntime {
         committed.add(id)
         return { task: delivered, admitted: true }
       } finally {
-        this.settle(held, committed, sent.execution)
+        this.settle(held, committed, sent)
       }
     }))
   }
@@ -311,7 +321,7 @@ export class ScheduleRuntime {
           committed.add(task.record.id)
         }
       } finally {
-        this.settle(held, committed, sent.execution)
+        this.settle(held, committed, sent)
       }
       return []
     } catch (error: unknown) {
@@ -343,8 +353,11 @@ export class ScheduleRuntime {
 
   /**
    * Reconstruct a still-queued last delivery after a Host restart without storing model completion state.
+   * A reminder requeued past {@link MAX_STALLED_RECOVERIES} without being consumed pauses its tasks
+   * instead of waking another failing turn.
    * @param task - Task whose last delivered message may still wait in its target inbox.
-   * @returns Whether the task holds its slot for that delivery; a woken reminder of a `new` target holds none.
+   * @returns Whether to skip this task's delivery because its slot is held or a stalled pause just paused it;
+   *   a woken reminder of a `new` target holds none.
    */
   private async recoverOutstandingExecution(task: ScheduleTask): Promise<boolean> {
     if (this.executing.has(task.record.id)) return true
@@ -359,10 +372,23 @@ export class ScheduleRuntime {
       return false
     }
     const message = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].find(candidate => candidate.id === receipt.messageId)
-    if (message === undefined) return false
+    if (message === undefined) {
+      // Consumed by its target (delivered, canceled, or processed): the next recovery cycle starts from zero.
+      this.stalledRecoveries.delete(receipt.messageId)
+      return false
+    }
     const held = this.tasks().filter(candidate => candidate.target.kind !== 'new'
       && candidate.lastDelivery?.messageId === receipt.messageId
       && candidate.lastDelivery.targetSessionId === receipt.targetSessionId).map(candidate => candidate.record.id)
+    const stalls = (this.stalledRecoveries.get(receipt.messageId) ?? 0) + 1
+    if (stalls > MAX_STALLED_RECOVERIES) {
+      // Another requeue would wake another failing turn. Pause the tasks instead; resuming them
+      // through Schedule management retries the delivery from a zeroed count.
+      const paused = await this.pauseStalledDeliveries(held, receipt.messageId)
+      if (paused) this.stalledRecoveries.delete(receipt.messageId)
+      return true
+    }
+    this.stalledRecoveries.set(receipt.messageId, stalls)
     for (const id of held) this.executing.add(id)
     try {
       if (agent.status === 'idle') {
@@ -407,12 +433,12 @@ export class ScheduleRuntime {
   }
 
   /** Release each uncommitted held slot now and each committed one at the target Agent's whole-agent idle boundary. */
-  private settle(held: readonly ScheduleId[], committed: ReadonlySet<ScheduleId>, execution: Promise<void> | undefined): void {
+  private settle(held: readonly ScheduleId[], committed: ReadonlySet<ScheduleId>, sent: SentReminder | undefined): void {
     for (const id of held) {
       if (!committed.has(id)) this.executing.delete(id)
     }
     const watched = held.filter(id => committed.has(id))
-    if (watched.length > 0 && execution !== undefined) this.watchExecution(watched, execution)
+    if (watched.length > 0 && sent !== undefined && sent.execution !== undefined) this.watchExecution(watched, sent.execution)
   }
 
   /** Release admitted executions at the target Agent's whole-agent idle boundary, then recompute the timer. */
@@ -424,6 +450,40 @@ export class ScheduleRuntime {
       this.requestDrive()
     }
     void execution.then(finish, finish)
+  }
+
+  /**
+   * Pause the held tasks of one reminder that the recovery kept requeueing past
+   * {@link MAX_STALLED_RECOVERIES}, so a deterministically failing target cannot retry forever.
+   * Resuming the tasks through Schedule management retries the delivery; the underlying Session
+   * failure stays visible in that Session.
+   * @param held - Tasks sharing the stalled reminder identity.
+   * @param messageId - Stalled reminder identity, for the diagnostic.
+   * @returns Whether every held task is now inactive (paused, ended, or deleted); `false` when the
+   *   pause could not be committed, which keeps the stall count for the next recovery attempt.
+   */
+  private async pauseStalledDeliveries(held: readonly ScheduleId[], messageId: ScheduleDeliveryReceipt['messageId']): Promise<boolean> {
+    const paused: ScheduleId[] = []
+    try {
+      // The caller runs inside the serialized delivery transaction, so these commits cannot
+      // interleave with a management edit.
+      for (const id of held) {
+        const task = this.tasks().find(candidate => candidate.record.id === id)
+        if (task === undefined || task.status !== 'active') continue
+        const floor = task.updatedAt === undefined ? Number.NEGATIVE_INFINITY : Date.parse(task.updatedAt) + 1
+        await this.commit({ ...task, status: 'paused', updatedAt: new Date(Math.max(Date.now(), floor)).toISOString() })
+        paused.push(id)
+      }
+    } catch (error: unknown) {
+      // The next recovery attempt retries the pause; the repeated requeue failures stay logged either way.
+      this.ctx.logger.warn(`schedule: could not pause task(s) ${JSON.stringify(held)} after ${String(MAX_STALLED_RECOVERIES)} requeues of message ${messageId}: ${String(error)}`)
+      return false
+    }
+    for (const id of held) this.executing.delete(id)
+    if (paused.length > 0) {
+      this.ctx.logger.warn(`schedule: paused task(s) ${JSON.stringify(paused)}: message ${messageId} was requeued ${String(MAX_STALLED_RECOVERIES)} times without being consumed; fix the target Session and resume the tasks to retry`)
+    }
+    return paused.length === held.length
   }
 
   /** Apply one receipt to the target, involved Sessions, and history while keeping the scheduled occurrence. */

@@ -346,7 +346,7 @@ Notices append at the next step boundary and preserve the existing request prefi
 - Cron uses five-field Vixie syntax; RRULE has a bounded RFC 5545 profile. Both use current IANA data. Restart preserves committed occurrences; exhaustion ends a task after its final delivery.
 - JSON serializes the whole unit including retained histories, and open loads all tasks. Pagination bounds response counts, not storage, memory, prompt bytes, or write cost.
 - The delivery floor is 60 seconds, or the configured interval for `new` targets, measured from the previous occurrence. Late deliveries collapse missed occurrences; per-delivery Sessions can overlap without a concurrency cap.
-- Recovery checks the latest receipt Session before delivery. Change notices are best-effort and reach only loaded involved Agents.
+- Recovery checks the latest receipt Session before delivery, and requeues a reminder that still waits in that Session's inbox at most three times before pausing its tasks; resuming them retries the delivery from a zeroed count. Change notices are best-effort and reach only loaded involved Agents.
 
 <a id="dev-note"></a>
 ### Dev Note

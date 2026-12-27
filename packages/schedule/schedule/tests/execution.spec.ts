@@ -5,18 +5,36 @@ import { createTestAgent, mountAgentLoopTestDependencies, mountAgentLoopTestHarn
 import GoalService from '@deepseek-ai/dsh-goal'
 import * as goalRoundDriver from '@deepseek-ai/dsh-goal-round-driver'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { expect, it, vi } from 'vitest'
 import type { ScheduleId } from '../src/types.ts'
-import { createRRuleScheduleRecord } from '../src/domain.ts'
+import { createAfterScheduleRecord, createRRuleScheduleRecord } from '../src/domain.ts'
 import { MIN_DELIVERY_INTERVAL_MS, ScheduleRuntime } from '../src/runtime.ts'
 import type { ScheduleTask } from '../src/storage.ts'
 import { seededTask } from './harness.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
 const LIMITS = { retention: { days: 30, records: 200 }, newSessionIntervalMs: 3_600_000 }
+
+/** Adapter that fails the first `failures` model requests, then answers normally. */
+class ScriptedAdapter extends LlmAdapter {
+  readonly requests: GenerateOptions[] = []
+
+  constructor(private readonly failures: number) { super() }
+
+  override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    this.requests.push(options)
+    if (this.requests.length <= this.failures) throw new Error('mock provider unavailable')
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'text-delta', index: 0, text: 'done' }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: 'done' } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+}
+
 
 class HangingAdapter extends LlmAdapter {
   readonly requests: GenerateOptions[] = []
@@ -231,5 +249,99 @@ it('consolidates manual executions while a real Goal round is in flight', async 
     }
   } finally {
     await ctx.fiber.dispose()
+  }
+})
+
+/** One requeued reminder whose target returns it unprocessed is a stalled recovery; three stall the task. */
+const stalledReceipt = (messageId: MessageId, sessionId: SessionId) => ({
+  scheduledAt: '2026-09-16T00:00:00.000Z', deliveredAt: '2026-09-16T00:00:00.000Z',
+  messageId, targetSessionId: sessionId,
+})
+
+it('pauses tasks whose recovered reminder keeps returning to the inbox unprocessed', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date('2026-09-16T00:01:02.000Z'))
+  const ctx = new Context()
+  try {
+    await mountAgentLoopTestDependencies(ctx)
+    const loop = await mountAgentLoopTestHarness(ctx)
+    // A target without a model fails every turn between the inbox claim and `step/start`, so each
+    // failed turn returns the reminder unprocessed — the working-directory-failure shape.
+    const agent = await loop.create(brandString<SessionId>('stall-owner'))
+    const message = createUserMessage({ content: [{ type: 'text', text: 'Stored reminder batch' }], source: { kind: 'schedule' } })
+    agent.inject(message)
+    const record = createAfterScheduleRecord(brandString<ScheduleId>('stall'), 'Stall', 1, Date.now() - 2000, 'Stall')
+    const receipt = stalledReceipt(message.id, agent.session.id)
+    const tasks: ScheduleTask[] = [seededTask(record, { kind: 'session', sessionId: agent.session.id }, {
+      lastDelivery: receipt,
+      deliveryHistory: { records: [{ ...receipt, prompt: record.prompt }], earlierRecordsUnavailable: false, earlierRecordsPruned: false },
+    })]
+    ctx.provide('sessionController', { resolveAgent: async () => ({ agent }) } as never)
+    ctx.on('session/flush', () => {})
+    const warning = vi.spyOn(ctx.logger, 'warn')
+    const commit = vi.fn(async (task: ScheduleTask) => { tasks[0] = task })
+    const runtime = new ScheduleRuntime(ctx, () => tasks, work => work(), commit, () => {}, LIMITS, async () => agent, () => ctx.get('sessionController'), async () => undefined)
+    try {
+      runtime.requestDrive()
+      for (let round = 0; round < 64 && tasks[0]?.status === 'active'; round += 1) await vi.advanceTimersByTimeAsync(1)
+      // Three recoveries requeued the same identity once each; the fourth attempt pauses durably instead.
+      expect(tasks[0]).toMatchObject({ status: 'paused', record })
+      expect(commit).toHaveBeenCalledWith(expect.objectContaining({ status: 'paused', record }))
+      const turns = agent.session.snapshotEvents().filter(event => event.type === 'turn/start')
+      expect(turns).toHaveLength(3)
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining(`paused task(s) ["${record.id}"]`))
+      expect([...agent.inbox.nextTurn, ...agent.inbox.nextStep].map(candidate => candidate.id)).toContain(message.id)
+      const splicesBefore = agent.session.snapshotEvents().filter(event => event.type === 'agent/inbox/spliced').length
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(agent.session.snapshotEvents().filter(event => event.type === 'agent/inbox/spliced')).toHaveLength(splicesBefore)
+      expect(tasks[0]?.status).toBe('paused')
+    } finally {
+      await runtime.dispose()
+    }
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
+it('keeps a task active when a recovered reminder is consumed after one failed attempt', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date('2026-09-16T00:01:02.000Z'))
+  const ctx = new Context()
+  try {
+    await mountAgentLoopTestDependencies(ctx)
+    const loop = await mountAgentLoopTestHarness(ctx)
+    const adapter = new ScriptedAdapter(1)
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const agent = await loop.create(brandString<SessionId>('recover-owner'), { provider: 'mock', model: 'mock' })
+    const message = createUserMessage({ content: [{ type: 'text', text: 'Stored reminder batch' }], source: { kind: 'schedule' } })
+    agent.inject(message)
+    const record = createAfterScheduleRecord(brandString<ScheduleId>('recover'), 'Recover', 1, Date.now() - 2000, 'Recover')
+    const receipt = stalledReceipt(message.id, agent.session.id)
+    const tasks: ScheduleTask[] = [seededTask(record, { kind: 'session', sessionId: agent.session.id }, {
+      lastDelivery: receipt,
+      deliveryHistory: { records: [{ ...receipt, prompt: record.prompt }], earlierRecordsUnavailable: false, earlierRecordsPruned: false },
+    })]
+    ctx.provide('sessionController', { resolveAgent: async () => ({ agent }) } as never)
+    ctx.on('session/flush', () => {})
+    const warning = vi.spyOn(ctx.logger, 'warn')
+    const commit = vi.fn(async (task: ScheduleTask) => { tasks[0] = task })
+    const runtime = new ScheduleRuntime(ctx, () => tasks, work => work(), commit, () => {}, LIMITS, async () => agent, () => ctx.get('sessionController'), async () => undefined)
+    try {
+      runtime.requestDrive()
+      for (let round = 0; round < 64 && tasks[0]?.status === 'active'; round += 1) await vi.advanceTimersByTimeAsync(1)
+      // The consumed reminder clears the stall counter; the one-shot rule delivers once and ends.
+      expect(tasks[0]).toMatchObject({ status: 'ended', record })
+      expect(tasks[0]?.lastDelivery?.messageId).not.toBe(message.id)
+      // The driver may auto-retry the returned reminder before the runtime observes the stall, so only the
+      // observable outcome is asserted: the counter cleared, the task delivered again, and nothing paused.
+      expect([...agent.inbox.nextTurn, ...agent.inbox.nextStep]).toHaveLength(0)
+      expect(warning).not.toHaveBeenCalledWith(expect.stringContaining('paused task(s)'))
+    } finally {
+      await runtime.dispose()
+    }
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
   }
 })
