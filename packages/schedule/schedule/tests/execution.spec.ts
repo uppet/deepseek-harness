@@ -270,6 +270,8 @@ it('pauses tasks whose recovered reminder keeps returning to the inbox unprocess
     const agent = await loop.create(brandString<SessionId>('stall-owner'))
     const message = createUserMessage({ content: [{ type: 'text', text: 'Stored reminder batch' }], source: { kind: 'schedule' } })
     agent.inject(message)
+    const unrelated = createUserMessage({ content: [{ type: 'text', text: 'Unrelated queued input' }], source: { kind: 'user' } })
+    agent.inject(unrelated)
     const record = createAfterScheduleRecord(brandString<ScheduleId>('stall'), 'Stall', 1, Date.now() - 2000, 'Stall')
     const receipt = stalledReceipt(message.id, agent.session.id)
     const tasks: ScheduleTask[] = [seededTask(record, { kind: 'session', sessionId: agent.session.id }, {
@@ -291,6 +293,8 @@ it('pauses tasks whose recovered reminder keeps returning to the inbox unprocess
       expect(turns).toHaveLength(3)
       expect(warning).toHaveBeenCalledWith(expect.stringContaining(`paused task(s) ["${record.id}"]`))
       expect([...agent.inbox.nextTurn, ...agent.inbox.nextStep].map(candidate => candidate.id)).toContain(message.id)
+      // The pause must not clear the inbox: unrelated queued input survives it, unlike a cancel-based breaker.
+      expect([...agent.inbox.nextTurn, ...agent.inbox.nextStep].map(candidate => candidate.id)).toContain(unrelated.id)
       const splicesBefore = agent.session.snapshotEvents().filter(event => event.type === 'agent/inbox/spliced').length
       await vi.advanceTimersByTimeAsync(120_000)
       expect(agent.session.snapshotEvents().filter(event => event.type === 'agent/inbox/spliced')).toHaveLength(splicesBefore)
